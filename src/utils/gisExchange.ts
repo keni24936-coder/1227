@@ -12,13 +12,15 @@ import {
 } from '../types/survey';
 import {latLonToPlaneRect, planeRectToLatLon} from './japanGeo';
 
-const GIS_PALETTE = [
+export const GIS_PALETTE = [
   '#0284C7', // Sky Blue
   '#059669', // Emerald
   '#D97706', // Amber
   '#7C3AED', // Violet
   '#DC2626', // Crimson
   '#0D9488', // Teal
+  '#4F46E5', // Indigo
+  '#DB2777', // Pink
 ];
 
 export function pickNextGisColor(existingCount: number): string {
@@ -68,16 +70,46 @@ function toPropRecord(raw: unknown): Record<string, string | number | boolean | 
 }
 
 const GIS_POINT_NAME_KEYS = [
-  '点名',
-  '測点名',
-  '測点番号',
+  '基準点等名称',
+  '基準点名称',
+  '基準点等名',
   '基準点名',
   '基準点番号',
-  '点番号',
+  '街区点名称',
+  '街区点名',
+  '街区点番号',
+  '街区三角点名称',
+  '街区三角点名',
+  '街区多角点名称',
+  '街区多角点名',
+  '街区節点名称',
+  '街区節点名',
+  '補助点名称',
+  '補助点名',
+  '補助点番号',
+  '図根点名称',
+  '図根点名',
+  '図根点番号',
+  '図根三角点名',
+  '図根多角点名',
+  '節点名称',
+  '節点名',
+  '節点番号',
+  '境界点名称',
+  '境界点名',
+  '境界点番号',
+  '筆界点名称',
   '筆界点番号',
   '筆界点名',
   '筆界点ID',
   '筆界点id',
+  '点名称',
+  '点名',
+  '測点名称',
+  '測点名',
+  '測点番号',
+  '点番号',
+  'ポイント名称',
   'ポイント名',
   'point_name',
   'pointname',
@@ -111,6 +143,9 @@ const GIS_POINT_NAME_KEYS = [
   'code',
   'CODE',
 ];
+
+const SURVEY_POINT_NAME_KEY_RE =
+  /^(基準点等?|街区(?:三角|多角|節)?点|補助点|図根(?:三角|多角)?点|筆界点|境界点|節点|測点|点)(名称|名|番号|label|name)$/i;
 
 const GIS_LOT_KEYS = [
   '地番',
@@ -160,6 +195,10 @@ const GIS_FULL_ADDRESS_KEYS = [
 ];
 
 const GIS_CODE_KEYS = [
+  '基準点種別',
+  '街区点種別',
+  '補助点種別',
+  '点種別',
   'code',
   'CODE',
   'コード',
@@ -174,14 +213,31 @@ const GIS_CODE_KEYS = [
 ];
 
 const GIS_PRIORITY_META_KEYS = [
-  '点名',
-  '測点名',
-  '測点番号',
+  '基準点等名称',
+  '基準点名称',
   '基準点名',
-  '基準点番号',
-  '点番号',
+  '街区点名称',
+  '街区点名',
+  '補助点名称',
+  '補助点名',
+  '図根点名称',
+  '図根点名',
+  '節点名称',
+  '節点名',
+  '境界点名称',
+  '境界点名',
+  '筆界点名称',
   '筆界点番号',
   '筆界点名',
+  '点名称',
+  '点名',
+  '測点名称',
+  '測点名',
+  '測点番号',
+  '基準点番号',
+  '点番号',
+  '基準点種別',
+  '点種別',
   '地番',
   '番地',
   'chiban',
@@ -276,21 +332,116 @@ function isGenericFallbackName(
   return false;
 }
 
-export function formatGisFeatureLabel(feature: GisFeatureItem): string {
+const featureLabelCache = new WeakMap<GisFeatureItem, string>();
+const featureBBoxCache = new WeakMap<
+  GisFeatureItem,
+  {minX: number; maxX: number; minY: number; maxY: number}
+>();
+
+export function getGisFeatureBBox(feature: GisFeatureItem): {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+} {
+  const cached = featureBBoxCache.get(feature);
+  if (cached) return cached;
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  const coords = feature.coords;
+  for (let i = 0; i < coords.length; i++) {
+    const c = coords[i];
+    if (c.x < minX) minX = c.x;
+    if (c.x > maxX) maxX = c.x;
+    if (c.y < minY) minY = c.y;
+    if (c.y > maxY) maxY = c.y;
+  }
+  const bbox = {minX, maxX, minY, maxY};
+  featureBBoxCache.set(feature, bbox);
+  return bbox;
+}
+
+function readPropByField(
+  props: Record<string, string | number | boolean | null>,
+  field: string
+): string {
+  const exact = props[field];
+  if (exact !== undefined && exact !== null && String(exact).trim() !== '') {
+    return String(exact).trim();
+  }
+  const target = field.replace(/[\u3000\s_]+/g, '').toLowerCase();
+  for (const [k, v] of Object.entries(props)) {
+    if (v === undefined || v === null) continue;
+    const s = String(v).trim();
+    if (!s) continue;
+    if (k.replace(/[\u3000\s_]+/g, '').toLowerCase() === target) {
+      return s;
+    }
+  }
+  return '';
+}
+
+export function collectGisLayerPropertyKeys(
+  layer: GisLayer,
+  zone: number,
+  sampleLimit = 250
+): string[] {
+  const source =
+    layer.features.length > 0
+      ? layer.features.slice(0, sampleLimit)
+      : layer.kind === 'pmtiles' && layer.pmtilesMeta?.tileType === 'mvt'
+      ? getCachedVectorFeaturesForLayer(layer.id, zone, sampleLimit)
+      : [];
+  const keySet = new Set<string>();
+  for (let i = 0; i < source.length; i++) {
+    const props = source[i].properties;
+    for (const [k, v] of Object.entries(props)) {
+      if (k === '_layer' || v === null || v === undefined) continue;
+      if (String(v).trim() === '') continue;
+      keySet.add(k);
+    }
+  }
+  const rank = (k: string) => {
+    const idx = GIS_PRIORITY_META_KEYS.indexOf(k);
+    if (idx >= 0) return idx;
+    const norm = k.toLowerCase();
+    const pIdx = GIS_PRIORITY_META_KEYS.findIndex((pk) => pk.toLowerCase() === norm);
+    return pIdx >= 0 ? pIdx : GIS_PRIORITY_META_KEYS.length + 10;
+  };
+  return Array.from(keySet).sort((a, b) => rank(a) - rank(b) || a.localeCompare(b, 'ja'));
+}
+
+export function formatGisFeatureLabel(
+  feature: GisFeatureItem,
+  preferredField?: string
+): string {
+  const field = preferredField?.trim();
+  if (field) {
+    const custom = readPropByField(feature.properties, field);
+    if (custom) return custom;
+  }
+  const cached = featureLabelCache.get(feature);
+  if (cached !== undefined) return cached;
   const {lot} = extractGisLotInfo(feature.properties);
   const generic = isGenericFallbackName(feature.name, feature.properties);
+  let label = '';
   if (feature.geometryType === 'Polygon' && lot) {
     if (generic || feature.name === lot) {
-      return lot;
+      label = lot;
+    } else if (!feature.name.includes(lot)) {
+      label = `${feature.name} (${lot})`;
+    } else {
+      label = feature.name;
     }
-    if (!feature.name.includes(lot)) {
-      return `${feature.name} (${lot})`;
-    }
+  } else if (generic && lot) {
+    label = lot;
+  } else {
+    label = feature.name || lot || feature.code || '';
   }
-  if (generic && lot) {
-    return lot;
-  }
-  return feature.name || lot || feature.code || '';
+  featureLabelCache.set(feature, label);
+  return label;
 }
 
 export function sortGisAttributeEntries(
@@ -311,6 +462,20 @@ export function sortGisAttributeEntries(
   return entries.slice(0, limit);
 }
 
+function findRegexPropString(
+  props: Record<string, string | number | boolean | null>,
+  re: RegExp
+): string {
+  for (const [k, v] of Object.entries(props)) {
+    if (v === undefined || v === null) continue;
+    const s = String(v).trim();
+    if (!s) continue;
+    const nk = k.replace(/[\u3000\s_]+/g, '');
+    if (re.test(nk)) return s;
+  }
+  return '';
+}
+
 function pickFeatureName(
   props: Record<string, string | number | boolean | null>,
   fallback: string,
@@ -321,6 +486,8 @@ function pickFeatureName(
   if (preferLot && lot) {
     return lot;
   }
+  const hitSurvey = findRegexPropString(props, SURVEY_POINT_NAME_KEY_RE);
+  if (hitSurvey) return hitSurvey;
   const hit = findFirstPropString(props, GIS_POINT_NAME_KEYS);
   if (hit) return hit;
   if (lot) return lot;
@@ -1423,6 +1590,20 @@ export async function probePmtilesSampleLabels(
   return labels;
 }
 
+const MAX_VECTOR_TILE_CACHE = 120;
+
+function setVectorTileCache(key: string, items: GisFeatureItem[]): void {
+  if (vectorTileCache.has(key)) {
+    vectorTileCache.delete(key);
+  }
+  vectorTileCache.set(key, items);
+  while (vectorTileCache.size > MAX_VECTOR_TILE_CACHE) {
+    const oldestKey = vectorTileCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    vectorTileCache.delete(oldestKey);
+  }
+}
+
 export async function fetchPmtilesVectorTile(
   layer: GisLayer,
   z: number,
@@ -1432,7 +1613,12 @@ export async function fetchPmtilesVectorTile(
 ): Promise<GisFeatureItem[]> {
   const key = `${layer.id}:${zone}:${z}:${tx}:${ty}`;
   const cached = vectorTileCache.get(key);
-  if (cached) return cached;
+  if (cached) {
+    // Refresh LRU order on hit
+    vectorTileCache.delete(key);
+    vectorTileCache.set(key, cached);
+    return cached;
+  }
 
   const inFlight = vectorPending.get(key);
   if (inFlight) return inFlight;
@@ -1443,7 +1629,7 @@ export async function fetchPmtilesVectorTile(
       if (!pm) return [];
       const res = await pm.getZxy(z, tx, ty);
       if (!res || !res.data || res.data.byteLength === 0) {
-        vectorTileCache.set(key, []);
+        setVectorTileCache(key, []);
         return [];
       }
 
@@ -1452,8 +1638,10 @@ export async function fetchPmtilesVectorTile(
       const seqRef = {n: 0};
 
       for (const [mvtLayerName, mvtLayer] of Object.entries(vt.layers)) {
-        const limit = Math.min(mvtLayer.length, 1500);
-        for (let i = 0; i < limit; i++) {
+        const total = mvtLayer.length;
+        const limit = Math.min(total, 1500);
+        // Process point features first so survey/control points are never truncated on dense tiles
+        const processIndex = (i: number) => {
           const rawFeat = mvtLayer.feature(i);
           const geo = rawFeat.toGeoJSON(tx, ty, z) as {
             id?: string | number;
@@ -1485,12 +1673,29 @@ export async function fetchPmtilesVectorTile(
           );
           for (const item of extracted) {
             item.id = `${layer.id}_mvt_${z}_${tx}_${ty}_${mvtLayerName}_${i}_${item.id}`;
+            getGisFeatureBBox(item);
             out.push(item);
           }
+        };
+
+        const nonPointIndices: number[] = [];
+        let processed = 0;
+        for (let i = 0; i < total && processed < limit; i++) {
+          const rawFeat = mvtLayer.feature(i);
+          if (rawFeat.type === 1) {
+            processIndex(i);
+            processed++;
+          } else {
+            nonPointIndices.push(i);
+          }
+        }
+        for (let k = 0; k < nonPointIndices.length && processed < limit; k++) {
+          processIndex(nonPointIndices[k]);
+          processed++;
         }
       }
 
-      vectorTileCache.set(key, out);
+      setVectorTileCache(key, out);
       return out;
     } catch (err) {
       console.warn('PMTiles vector tile decode/fetch error:', layer.name, {z, tx, ty}, err);
@@ -1558,6 +1763,7 @@ export function gisFeatureToSurveyPoint(
     customZ?: number;
     vertexIndex?: number | null;
     pointType?: PointType;
+    preferredLabelField?: string;
   }
 ): Omit<SurveyPoint, 'id' | 'createdAt'> {
   const coord =
@@ -1567,7 +1773,10 @@ export function gisFeatureToSurveyPoint(
       ? feature.coords[options.vertexIndex]
       : feature.anchor;
 
-  const baseName = options?.customName?.trim() || formatGisFeatureLabel(feature) || 'GIS点';
+  const baseName =
+    options?.customName?.trim() ||
+    formatGisFeatureLabel(feature, options?.preferredLabelField) ||
+    'GIS点';
   const zVal =
     options?.customZ !== undefined && Number.isFinite(options.customZ)
       ? options.customZ

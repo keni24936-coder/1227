@@ -985,6 +985,7 @@ export interface GisLayer {
   visible: boolean;
   opacity: number;
   color: string;
+  labelField?: string;
   createdAt: string;
   bounds?: GisLayerBounds;
   features: GisFeatureItem[];

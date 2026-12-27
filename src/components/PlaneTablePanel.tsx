@@ -44,6 +44,7 @@ interface PlaneTablePanelProps {
   gisLayers?: GisLayer[];
   gisMaxDisplaySpanM?: number;
   onChangeGisMaxDisplaySpanM?: (spanM: number) => void;
+  jobId?: string;
   onUpdateGisLayer?: (layerId: string, patch: Partial<GisLayer>) => void;
   onOpenSettingsGis?: () => void;
   onPromoteGisFeature?: (
@@ -167,6 +168,7 @@ export const PlaneTablePanel: React.FC<PlaneTablePanelProps> = ({
   gisLayers = [],
   gisMaxDisplaySpanM = 2500,
   onChangeGisMaxDisplaySpanM,
+  jobId,
   onUpdateGisLayer,
   onOpenSettingsGis,
   onPromoteGisFeature,
@@ -576,6 +578,7 @@ export const PlaneTablePanel: React.FC<PlaneTablePanelProps> = ({
       {/* Main Plane Table Canvas (top tools live inside SurveyPlanMap's minimizable overlay so canvas never shifts) */}
       <div className="relative flex-1 min-h-0 flex flex-col">
         <SurveyPlanMap
+          jobId={jobId}
           points={points}
           lines={lines}
           memos={memos}

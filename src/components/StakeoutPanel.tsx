@@ -114,6 +114,7 @@ interface StakeoutPanelProps {
   gisLayers?: GisLayer[];
   gisMaxDisplaySpanM?: number;
   onChangeGisMaxDisplaySpanM?: (spanM: number) => void;
+  jobId?: string;
   onUpdateGisLayer?: (layerId: string, patch: Partial<GisLayer>) => void;
   onOpenSettingsGis?: () => void;
   alignmentRoute?: AlignmentRoute | null;
@@ -239,6 +240,7 @@ export const StakeoutPanel: React.FC<StakeoutPanelProps> = ({
   gisLayers = [],
   gisMaxDisplaySpanM = 2500,
   onChangeGisMaxDisplaySpanM,
+  jobId,
   onUpdateGisLayer,
   onOpenSettingsGis,
   alignmentRoute = null,
@@ -2844,6 +2846,7 @@ export const StakeoutPanel: React.FC<StakeoutPanelProps> = ({
             })()}
 
             <SurveyPlanMap
+              jobId={jobId}
               points={mapPoints}
               lines={lines}
               observations={observations}

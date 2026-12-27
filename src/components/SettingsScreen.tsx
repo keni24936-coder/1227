@@ -60,8 +60,10 @@ import {
 } from '../types/survey';
 import {TrimbleS5Driver} from '../services/trimbleS5Driver';
 import {
+  collectGisLayerPropertyKeys,
   formatGisFeatureLabel,
   getCachedVectorFeaturesForLayer,
+  GIS_PALETTE,
   loadPmtilesFromFile,
   loadPmtilesFromUrl,
   parseCsvToGisLayer,
@@ -5006,7 +5008,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                               const labels = Array.from(
                                 new Set(
                                   sampleSource
-                                    .map((f) => formatGisFeatureLabel(f).trim())
+                                    .map((f) => formatGisFeatureLabel(f, gl.labelField).trim())
                                     .filter(Boolean)
                                 )
                               ).slice(0, 4);
@@ -5096,22 +5098,92 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                       </div>
 
                       {onUpdateGisLayer && (
-                        <div className="flex items-center gap-2.5 pl-1 text-[11px] text-slate-600">
-                          <span className="font-bold shrink-0">透過度</span>
-                          <input
-                            type="range"
-                            min={0.1}
-                            max={1}
-                            step={0.05}
-                            value={gl.opacity ?? 0.85}
-                            onChange={(e) =>
-                              onUpdateGisLayer(gl.id, {opacity: parseFloat(e.target.value)})
-                            }
-                            className="flex-1 max-w-[200px] accent-[#CA8A04]"
-                          />
-                          <span className="font-mono font-bold w-9 text-right">
-                            {Math.round((gl.opacity ?? 0.85) * 100)}%
-                          </span>
+                        <div className="space-y-1.5 pl-1 text-[11px] text-slate-600">
+                          {gl.pmtilesMeta?.tileType !== 'raster' && (() => {
+                            const propKeys = collectGisLayerPropertyKeys(gl, zone);
+                            const currentField = gl.labelField ?? '';
+                            const hasCurrentInKeys =
+                              !currentField || propKeys.includes(currentField);
+                            return (
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-bold shrink-0">点名項目</span>
+                                <select
+                                  value={currentField}
+                                  onChange={(e) =>
+                                    onUpdateGisLayer(gl.id, {
+                                      labelField: e.target.value || undefined,
+                                    })
+                                  }
+                                  aria-label={`${gl.name}の点名表示項目`}
+                                  className="h-7 px-2 rounded-lg border border-slate-300 bg-white text-[11px] font-bold text-slate-900 max-w-[220px]"
+                                >
+                                  <option value="">自動（標準）</option>
+                                  {!hasCurrentInKeys && (
+                                    <option value={currentField}>{currentField}</option>
+                                  )}
+                                  {propKeys.map((k) => (
+                                    <option key={k} value={k}>
+                                      {k}
+                                    </option>
+                                  ))}
+                                </select>
+                                {propKeys.length === 0 && gl.kind === 'pmtiles' && (
+                                  <span className="text-[10px] text-slate-400">
+                                    地図を表示すると項目候補が読み込まれます
+                                  </span>
+                                )}
+                              </div>
+                            );
+                          })()}
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-bold shrink-0">表示色</span>
+                            {GIS_PALETTE.map((swatch) => {
+                              const active = gl.color.toLowerCase() === swatch.toLowerCase();
+                              return (
+                                <button
+                                  key={swatch}
+                                  type="button"
+                                  onClick={() => onUpdateGisLayer(gl.id, {color: swatch})}
+                                  aria-label={`${gl.name}の色を${swatch}に変更`}
+                                  className={`w-6 h-6 rounded-full border-2 transition-transform ${
+                                    active
+                                      ? 'border-slate-900 scale-110 shadow-xs'
+                                      : 'border-white shadow-2xs hover:scale-105'
+                                  }`}
+                                  style={{backgroundColor: swatch}}
+                                />
+                              );
+                            })}
+                            <label
+                              className="h-6 px-2 rounded-full border border-slate-300 bg-white hover:bg-slate-50 flex items-center gap-1 cursor-pointer text-[10px] font-bold text-slate-700"
+                              title="任意の色を選択"
+                            >
+                              <input
+                                type="color"
+                                value={/^#[0-9a-fA-F]{6}$/.test(gl.color) ? gl.color : '#0284C7'}
+                                onChange={(e) => onUpdateGisLayer(gl.id, {color: e.target.value})}
+                                className="w-3.5 h-3.5 p-0 border-0 bg-transparent cursor-pointer"
+                              />
+                              <span>他色</span>
+                            </label>
+                          </div>
+                          <div className="flex items-center gap-2.5">
+                            <span className="font-bold shrink-0">透過度</span>
+                            <input
+                              type="range"
+                              min={0.1}
+                              max={1}
+                              step={0.05}
+                              value={gl.opacity ?? 0.85}
+                              onChange={(e) =>
+                                onUpdateGisLayer(gl.id, {opacity: parseFloat(e.target.value)})
+                              }
+                              className="flex-1 max-w-[200px] accent-[#CA8A04]"
+                            />
+                            <span className="font-mono font-bold w-9 text-right">
+                              {Math.round((gl.opacity ?? 0.85) * 100)}%
+                            </span>
+                          </div>
                         </div>
                       )}
                     </div>

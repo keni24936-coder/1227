@@ -277,6 +277,7 @@ interface MeasureTopoPanelProps {
   gisLayers?: GisLayer[];
   gisMaxDisplaySpanM?: number;
   onChangeGisMaxDisplaySpanM?: (spanM: number) => void;
+  jobId?: string;
   onUpdateGisLayer?: (layerId: string, patch: Partial<GisLayer>) => void;
   onOpenSettingsGis?: () => void;
 }
@@ -396,6 +397,7 @@ export const MeasureTopoPanel: React.FC<MeasureTopoPanelProps> = ({
   gisLayers = [],
   gisMaxDisplaySpanM = 2500,
   onChangeGisMaxDisplaySpanM,
+  jobId,
   onUpdateGisLayer,
   onOpenSettingsGis,
 }) => {
@@ -2771,6 +2773,7 @@ export const MeasureTopoPanel: React.FC<MeasureTopoPanelProps> = ({
           )}
           <div className="relative flex-1 min-h-0 flex flex-col bg-white">
             <SurveyPlanMap
+              jobId={jobId}
               points={mapPointsOverride ?? points}
               lines={mapLinesOverride ?? lines}
               memos={memos}

@@ -5378,7 +5378,10 @@ export default function App() {
       const nowIso = new Date().toISOString();
       const baseTs = Date.now();
       const candidates = sourceFeats.map((f, idx) => {
-        const base = gisFeatureToSurveyPoint(f, {pointType: 'control'});
+        const base = gisFeatureToSurveyPoint(f, {
+          pointType: 'control',
+          preferredLabelField: layer.labelField,
+        });
         return {
           ...base,
           id: `gis_pt_${baseTs}_${idx}`,
@@ -5950,6 +5953,7 @@ export default function App() {
 
         {activeTab === 'observe' && (
           <MeasureTopoPanel
+            jobId={job.id}
             jobName={job.name}
             obsDate={job.obsDate}
             weather={job.weather}
@@ -6332,6 +6336,7 @@ export default function App() {
 
         {activeTab === 'stakeout' && (
           <StakeoutPanel
+            jobId={job.id}
             points={stakeoutPoints}
             lines={visibleLines}
             selectedTargetId={stakeoutTargetId}
@@ -7189,6 +7194,7 @@ export default function App() {
 
         {activeTab === 'plane_table' && (
           <PlaneTablePanel
+            jobId={job.id}
             jobName={job.name}
             points={visiblePoints}
             totalPointCount={job.points.length}

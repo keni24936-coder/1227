@@ -74,11 +74,14 @@ import {
   tileToLatLon,
 } from '../utils/japanGeo';
 import {
+  collectGisLayerPropertyKeys,
   fetchPmtilesRasterTile,
   fetchPmtilesVectorTile,
   formatGisFeatureLabel,
   getCachedRasterTileUrl,
   getCachedVectorTileFeatures,
+  getGisFeatureBBox,
+  GIS_PALETTE,
   gisFeatureToSurveyPoint,
   sortGisAttributeEntries,
 } from '../utils/gisExchange';
@@ -334,7 +337,6 @@ function savePersistedMapViewport(
     } catch {
       // ignore storage errors
     }
-    return;
   }
   persistedMapViewportCache = entry;
   try {
@@ -886,11 +888,12 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
   useEffect(() => {
     return () => {
       if (hasPersistedViewportRef.current) {
+        const pv = pendingViewRef.current;
         savePersistedMapViewport(
           zoneRef.current,
-          centerRef.current.cx,
-          centerRef.current.cy,
-          ppmRef.current,
+          pv ? pv.cx : centerRef.current.cx,
+          pv ? pv.cy : centerRef.current.cy,
+          pv ? pv.ppm : ppmRef.current,
           jobIdRef.current
         );
       }
@@ -1752,7 +1755,8 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
     setSelectedGisVertexIdx(vertexIdx);
     const chosenCoord =
       vertexIdx !== null && feat.coords[vertexIdx] ? feat.coords[vertexIdx] : feat.anchor;
-    const baseLabel = formatGisFeatureLabel(feat) || feat.name || 'GIS点';
+    const featLayer = gisLayers.find((g) => g.id === feat.layerId);
+    const baseLabel = formatGisFeatureLabel(feat, featLayer?.labelField) || feat.name || 'GIS点';
     setGisPromoteName(
       vertexIdx !== null && feat.coords.length > 1
         ? `${baseLabel}_V${vertexIdx + 1}`
@@ -2464,6 +2468,16 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
           }
         }
         if (isCleanSingleTap) {
+          if (!isGisSuppressedByZoom && !isPickModeActive) {
+            const {sx, sy} = getSvgCoords(e.clientX, e.clientY);
+            const hitGis = findGisFeatureAtScreen(sx, sy);
+            if (hitGis) {
+              acts.openGisFeaturePopup(hitGis, null);
+              wasMultiTouchRef.current = false;
+              panDragRef.current = null;
+              return;
+            }
+          }
           if (selectedPtId) setSelectedPtId(null);
           if (selectedLineId) setSelectedLineId(null);
           if (selectedGisFeat) {
@@ -2896,9 +2910,16 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
         const tNW = latLonToTile(nwGeo.lat, nwGeo.lon, z);
         const tSE = latLonToTile(seGeo.lat, seGeo.lon, z);
         const count = (Math.abs(tSE.tx - tNW.tx) + 1) * (Math.abs(tSE.ty - tNW.ty) + 1);
-        if (count <= 20) break;
+        if (count <= 12) break;
         z--;
       }
+
+      const marginX = Math.max(20, (neWorld.x - swWorld.x) * 0.2);
+      const marginY = Math.max(20, (neWorld.y - swWorld.y) * 0.2);
+      const mMinX = swWorld.x - marginX;
+      const mMaxX = neWorld.x + marginX;
+      const mMinY = swWorld.y - marginY;
+      const mMaxY = neWorld.y + marginY;
 
       const tNW = latLonToTile(nwGeo.lat, nwGeo.lon, z);
       const tSE = latLonToTile(seGeo.lat, seGeo.lon, z);
@@ -2913,9 +2934,24 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
           if (meta.tileType === 'mvt') {
             const cached = getCachedVectorTileFeatures(layer.id, z, tx, ty, zone);
             if (cached !== undefined) {
-              for (const f of cached) {
-                if (!seenVectorIds.has(f.id)) {
-                  seenVectorIds.add(f.id);
+              for (let fi = 0; fi < cached.length; fi++) {
+                const f = cached[fi];
+                const bb = getGisFeatureBBox(f);
+                if (
+                  bb.maxX < mMinX ||
+                  bb.minX > mMaxX ||
+                  bb.maxY < mMinY ||
+                  bb.minY > mMaxY
+                ) {
+                  continue;
+                }
+                // Deduplicate identical point features that appear in adjacent MVT tile buffers
+                const dedupKey =
+                  f.geometryType === 'Point'
+                    ? `${layer.id}:P:${Math.round(f.anchor.x * 2)}:${Math.round(f.anchor.y * 2)}:${formatGisFeatureLabel(f, layer.labelField)}`
+                    : f.id;
+                if (!seenVectorIds.has(dedupKey)) {
+                  seenVectorIds.add(dedupKey);
                   vectorFeatures.push({layer, feature: f});
                 }
               }
@@ -2986,13 +3022,32 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
   useEffect(() => {
     if (pmtilesRenderData.pendingTasks.length === 0) return;
     let cancelled = false;
-    Promise.all(pmtilesRenderData.pendingTasks.map((fn) => fn())).then(() => {
-      if (!cancelled) {
-        setPmtileRev((r) => r + 1);
-      }
-    });
+    let bumpTimer: number | null = null;
+    let remaining = pmtilesRenderData.pendingTasks.length;
+    const scheduleBump = () => {
+      if (cancelled || bumpTimer !== null) return;
+      bumpTimer = window.setTimeout(() => {
+        bumpTimer = null;
+        if (!cancelled) {
+          setPmtileRev((r) => r + 1);
+        }
+      }, remaining <= 0 ? 0 : 120);
+    };
+    for (const fn of pmtilesRenderData.pendingTasks) {
+      fn().finally(() => {
+        remaining--;
+        if (!cancelled) {
+          if (remaining <= 0 && bumpTimer !== null) {
+            window.clearTimeout(bumpTimer);
+            bumpTimer = null;
+          }
+          scheduleBump();
+        }
+      });
+    }
     return () => {
       cancelled = true;
+      if (bumpTimer !== null) window.clearTimeout(bumpTimer);
     };
   }, [pmtilesRenderData.pendingTasks]);
 
@@ -3285,16 +3340,48 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
       }
     }
 
-    // 3. GIS point / polygon (lot/地番) / line features + obstacles (hidden in wide-area view)
+    // 3. GIS point (基準点・街区点・補助点等) / polygon (地番) / line features + obstacles
     if (!isGisSuppressedByZoom) {
+      const MAX_GIS_LABELS = 180;
+      let gisLabelCount = 0;
+      const seenSurveyLabelPos = new Map<string, Array<{sx: number; sy: number}>>();
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        if (it.kind !== 'point' || !it.text) continue;
+        const norm = it.text.trim();
+        let arr = seenSurveyLabelPos.get(norm);
+        if (!arr) {
+          arr = [];
+          seenSurveyLabelPos.set(norm, arr);
+        }
+        arr.push({sx: it.sx, sy: it.sy});
+      }
+
+      const seenGisPointLabelPos = new Map<
+        string,
+        Array<{sx: number; sy: number; wx: number; wy: number}>
+      >();
+      const seenGisAreaLinePos = new Map<
+        string,
+        Array<{
+          sx: number;
+          sy: number;
+          minX: number;
+          maxX: number;
+          minY: number;
+          maxY: number;
+        }>
+      >();
+
       const pushGisLabel = (gl: GisLayer, feat: GisFeatureItem, featureCountHint: number) => {
-        const label = formatGisFeatureLabel(feat).trim();
-        if (!label) return;
+        const isSelGis = selectedGisFeat?.id === feat.id;
+        if (!isSelGis && (gisLabelCount >= MAX_GIS_LABELS || items.length >= MAX_LABEL_CANDIDATES)) {
+          return;
+        }
         const {sx, sy} = toScr(feat.anchor.x, feat.anchor.y);
         if (sx < -40 || sx > viewWidth + 40 || sy < -40 || sy > viewHeight + 40) {
           return;
         }
-        const isSelGis = selectedGisFeat?.id === feat.id;
         if (feat.geometryType === 'Point') {
           if (isSelGis || markerObstacles.length < MAX_MARKER_OBSTACLES) {
             markerObstacles.push({
@@ -3311,67 +3398,143 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
             ? pixelsPerMeter >= 0.15 || featureCountHint <= 80
             : feat.geometryType === 'LineString'
             ? pixelsPerMeter >= 0.8 || featureCountHint <= 40
-            : pixelsPerMeter >= 0.25 || featureCountHint <= 80);
+            : pixelsPerMeter >= 0.2 || featureCountHint <= 80);
         if (!showGisLabel && !isSelGis) return;
-        if (feat.geometryType === 'Polygon' && feat.coords.length >= 3 && !isSelGis) {
-          let fMinX = Infinity;
-          let fMaxX = -Infinity;
-          let fMinY = Infinity;
-          let fMaxY = -Infinity;
-          for (const c of feat.coords) {
-            if (c.x < fMinX) fMinX = c.x;
-            if (c.x > fMaxX) fMaxX = c.x;
-            if (c.y < fMinY) fMinY = c.y;
-            if (c.y > fMaxY) fMaxY = c.y;
+        const bb = feat.geometryType !== 'Point' ? getGisFeatureBBox(feat) : null;
+        if (feat.geometryType === 'Polygon' && feat.coords.length >= 3 && !isSelGis && bb) {
+          const polyWpx = (bb.maxY - bb.minY) * pixelsPerMeter;
+          const polyHpx = (bb.maxX - bb.minX) * pixelsPerMeter;
+          if (Math.max(polyWpx, polyHpx) < 34) return;
+        }
+        const label = formatGisFeatureLabel(feat, gl.labelField).trim();
+        if (!label) return;
+
+        if (!isSelGis) {
+          if (feat.geometryType === 'Point') {
+            // Skip if the same name is already displayed as a registered survey point nearby
+            const surveyHits = seenSurveyLabelPos.get(label);
+            if (surveyHits) {
+              for (let i = 0; i < surveyHits.length; i++) {
+                if (Math.hypot(sx - surveyHits[i].sx, sy - surveyHits[i].sy) < 42) {
+                  return;
+                }
+              }
+            }
+            // Skip duplicate GIS point labels (e.g. MVT tile-buffer overlap or duplicate symbol+text layers)
+            const ptHits = seenGisPointLabelPos.get(label);
+            if (ptHits) {
+              for (let i = 0; i < ptHits.length; i++) {
+                const h = ptHits[i];
+                if (
+                  Math.hypot(feat.anchor.x - h.wx, feat.anchor.y - h.wy) < 2.0 ||
+                  Math.hypot(sx - h.sx, sy - h.sy) < 48
+                ) {
+                  return;
+                }
+              }
+              ptHits.push({sx, sy, wx: feat.anchor.x, wy: feat.anchor.y});
+            } else {
+              seenGisPointLabelPos.set(label, [{sx, sy, wx: feat.anchor.x, wy: feat.anchor.y}]);
+            }
+          } else if (bb) {
+            // Skip duplicate parcel/line labels split across MVT tile seams or MultiPolygons
+            const areaKey = `${gl.id}::${feat.geometryType}::${label}`;
+            const hits = seenGisAreaLinePos.get(areaKey);
+            if (hits) {
+              const seamPadM = Math.max(2, 4 / Math.max(0.05, pixelsPerMeter));
+              for (let i = 0; i < hits.length; i++) {
+                const h = hits[i];
+                const boxesClose =
+                  bb.minX <= h.maxX + seamPadM &&
+                  bb.maxX >= h.minX - seamPadM &&
+                  bb.minY <= h.maxY + seamPadM &&
+                  bb.maxY >= h.minY - seamPadM;
+                if (boxesClose || Math.hypot(sx - h.sx, sy - h.sy) < 160) {
+                  return;
+                }
+              }
+              hits.push({
+                sx,
+                sy,
+                minX: bb.minX,
+                maxX: bb.maxX,
+                minY: bb.minY,
+                maxY: bb.maxY,
+              });
+            } else {
+              seenGisAreaLinePos.set(areaKey, [
+                {
+                  sx,
+                  sy,
+                  minX: bb.minX,
+                  maxX: bb.maxX,
+                  minY: bb.minY,
+                  maxY: bb.maxY,
+                },
+              ]);
+            }
           }
-          const polyWpx = (fMaxY - fMinY) * pixelsPerMeter;
-          const polyHpx = (fMaxX - fMinX) * pixelsPerMeter;
-          if (Math.max(polyWpx, polyHpx) < 28) return;
         }
-        if (isSelGis || items.length < MAX_LABEL_CANDIDATES) {
-          items.push({
-            id: `gis_${feat.id}`,
-            kind: 'gis',
-            text: label,
-            sx,
-            sy,
-            markerRadius: feat.geometryType === 'Point' ? 7 : 0,
-            priority: isSelGis
-              ? 95
-              : feat.geometryType === 'Point'
-              ? 38
-              : feat.geometryType === 'Polygon'
-              ? 28
-              : 24,
-            alwaysShow: isSelGis,
-            fontSize: compactLabelSize ? 10.5 : 12,
-            fontWeight: feat.geometryType === 'Polygon' ? 700 : 600,
-            fill: gl.color,
-          });
-        }
+
+        items.push({
+          id: `gis_${feat.id}`,
+          kind: 'gis',
+          text: label,
+          sx,
+          sy,
+          markerRadius: feat.geometryType === 'Point' ? 7 : 0,
+          priority: isSelGis
+            ? 95
+            : feat.geometryType === 'Point'
+            ? 42
+            : feat.geometryType === 'Polygon'
+            ? 28
+            : 22,
+          alwaysShow: isSelGis,
+          fontSize: compactLabelSize ? 10.5 : 12,
+          fontWeight: feat.geometryType === 'Polygon' ? 700 : 600,
+          fill: gl.color,
+        });
+        if (!isSelGis) gisLabelCount++;
       };
+
+      // Bucket once so Point labels (基準点・街区点・補助点等) always come before Polygons/Lines
+      const gisPtQueue: Array<{gl: GisLayer; feat: GisFeatureItem; count: number}> = [];
+      const gisPolyQueue: Array<{gl: GisLayer; feat: GisFeatureItem; count: number}> = [];
+      const gisLineQueue: Array<{gl: GisLayer; feat: GisFeatureItem; count: number}> = [];
 
       for (const gl of gisLayers) {
         if (!gl.visible || gl.features.length === 0) continue;
-        for (const feat of gl.features) {
-          pushGisLabel(gl, feat, gl.features.length);
+        const cnt = gl.features.length;
+        for (let i = 0; i < cnt; i++) {
+          const feat = gl.features[i];
+          if (feat.geometryType === 'Point') gisPtQueue.push({gl, feat, count: cnt});
+          else if (feat.geometryType === 'Polygon') gisPolyQueue.push({gl, feat, count: cnt});
+          else gisLineQueue.push({gl, feat, count: cnt});
         }
       }
-      if (pmtilesRenderData.vectorFeatures.length > 0 && items.length < MAX_LABEL_CANDIDATES) {
-        const mvtCount = pmtilesRenderData.vectorFeatures.length;
-        const passOrder: Array<'Point' | 'Polygon' | 'LineString'> = [
-          'Point',
-          'Polygon',
-          'LineString',
-        ];
-        for (const geomKind of passOrder) {
-          if (items.length >= MAX_LABEL_CANDIDATES) break;
-          for (const {layer, feature} of pmtilesRenderData.vectorFeatures) {
-            if (feature.geometryType !== geomKind) continue;
-            if (items.length >= MAX_LABEL_CANDIDATES) break;
-            pushGisLabel(layer, feature, mvtCount);
+      if (pmtilesRenderData.vectorFeatures.length > 0) {
+        const mvtCnt = pmtilesRenderData.vectorFeatures.length;
+        for (let i = 0; i < mvtCnt; i++) {
+          const entry = pmtilesRenderData.vectorFeatures[i];
+          if (entry.feature.geometryType === 'Point') {
+            gisPtQueue.push({gl: entry.layer, feat: entry.feature, count: mvtCnt});
+          } else if (entry.feature.geometryType === 'Polygon') {
+            gisPolyQueue.push({gl: entry.layer, feat: entry.feature, count: mvtCnt});
+          } else {
+            gisLineQueue.push({gl: entry.layer, feat: entry.feature, count: mvtCnt});
           }
         }
+      }
+
+      for (let i = 0; i < gisPtQueue.length; i++) {
+        pushGisLabel(gisPtQueue[i].gl, gisPtQueue[i].feat, gisPtQueue[i].count);
+      }
+      for (let i = 0; i < gisPolyQueue.length; i++) {
+        pushGisLabel(gisPolyQueue[i].gl, gisPolyQueue[i].feat, gisPolyQueue[i].count);
+      }
+      for (let i = 0; i < gisLineQueue.length; i++) {
+        pushGisLabel(gisLineQueue[i].gl, gisLineQueue[i].feat, gisLineQueue[i].count);
       }
     }
 
@@ -4203,8 +4366,8 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
     setShowSavedAreasPanel(false);
   };
 
-  const memoGisVectorsLayer = useMemo(() => {
-    if (isGisSuppressedByZoom) return null;
+  // Fast screen-space hit-test for batched GIS & PMTiles SVG path layers
+  const findGisFeatureAtScreen = (sx: number, sy: number): GisFeatureItem | null => {
     const rotRad = (mapRotationDeg * Math.PI) / 180;
     const cosR = Math.cos(rotRad);
     const sinR = Math.sin(rotRad);
@@ -4219,347 +4382,372 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
         sy: viewHeight / 2 + u * sinR + v * cosR,
       };
     };
+    const wTap = screenToWorld(sx, sy);
 
-    const buildCulledPtsAttr = (coords: Array<{x: number; y: number}>) => {
-      let str = '';
-      let lastSx = NaN;
-      let lastSy = NaN;
-      const lastIdx = coords.length - 1;
-      for (let i = 0; i < coords.length; i++) {
-        const s = toScr(coords[i].x, coords[i].y);
-        if (i > 0 && i < lastIdx && Math.abs(s.sx - lastSx) < 1 && Math.abs(s.sy - lastSy) < 1) {
-          continue;
-        }
-        lastSx = s.sx;
-        lastSy = s.sy;
-        str += str ? ` ${s.sx.toFixed(1)},${s.sy.toFixed(1)}` : `${s.sx.toFixed(1)},${s.sy.toFixed(1)}`;
+    let bestPt: GisFeatureItem | null = null;
+    let bestPtDist = 18;
+    let bestLine: GisFeatureItem | null = null;
+    let bestLineDist = 10;
+    let bestPoly: GisFeatureItem | null = null;
+    let bestPolyArea = Infinity;
+
+    const pointInPoly = (wx: number, wy: number, coords: Array<{x: number; y: number}>) => {
+      let inside = false;
+      for (let i = 0, j = coords.length - 1; i < coords.length; j = i++) {
+        const xi = coords[i].x,
+          yi = coords[i].y;
+        const xj = coords[j].x,
+          yj = coords[j].y;
+        const intersect =
+          yi > wy !== yj > wy && wx < ((xj - xi) * (wy - yi)) / (yj - yi + 1e-12) + xi;
+        if (intersect) inside = !inside;
       }
-      return str;
+      return inside;
     };
 
+    const distToSegSq = (
+      px: number,
+      py: number,
+      ax: number,
+      ay: number,
+      bx: number,
+      by: number
+    ) => {
+      const abx = bx - ax;
+      const aby = by - ay;
+      const lenSq = abx * abx + aby * aby;
+      if (lenSq < 1e-9) return (px - ax) * (px - ax) + (py - ay) * (py - ay);
+      const t = Math.max(0, Math.min(1, ((px - ax) * abx + (py - ay) * aby) / lenSq));
+      const dx = px - (ax + abx * t);
+      const dy = py - (ay + aby * t);
+      return dx * dx + dy * dy;
+    };
+
+    const testFeature = (feat: GisFeatureItem) => {
+      if (feat.geometryType === 'Point') {
+        const ps = toScr(feat.anchor.x, feat.anchor.y);
+        const d = Math.hypot(ps.sx - sx, ps.sy - sy);
+        if (d < bestPtDist) {
+          bestPtDist = d;
+          bestPt = feat;
+        }
+        return;
+      }
+      const bb = getGisFeatureBBox(feat);
+      const tolM = 12 / Math.max(0.01, pixelsPerMeter);
+      if (
+        wTap.x < bb.minX - tolM ||
+        wTap.x > bb.maxX + tolM ||
+        wTap.y < bb.minY - tolM ||
+        wTap.y > bb.maxY + tolM
+      ) {
+        return;
+      }
+      if (feat.geometryType === 'LineString' && feat.coords.length >= 2) {
+        const threshSq = bestLineDist * bestLineDist;
+        let prev = toScr(feat.coords[0].x, feat.coords[0].y);
+        for (let i = 1; i < feat.coords.length; i++) {
+          const curr = toScr(feat.coords[i].x, feat.coords[i].y);
+          const dSq = distToSegSq(sx, sy, prev.sx, prev.sy, curr.sx, curr.sy);
+          if (dSq < threshSq) {
+            bestLineDist = Math.sqrt(dSq);
+            bestLine = feat;
+          }
+          prev = curr;
+        }
+        return;
+      }
+      if (feat.geometryType === 'Polygon' && feat.coords.length >= 3) {
+        if (pointInPoly(wTap.x, wTap.y, feat.coords)) {
+          const area = (bb.maxX - bb.minX) * (bb.maxY - bb.minY);
+          if (area < bestPolyArea) {
+            bestPolyArea = area;
+            bestPoly = feat;
+          }
+        }
+      }
+    };
+
+    for (const gl of gisLayers) {
+      if (!gl.visible || gl.features.length === 0) continue;
+      for (let i = 0; i < gl.features.length; i++) {
+        testFeature(gl.features[i]);
+      }
+    }
+    for (let i = 0; i < pmtilesRenderData.vectorFeatures.length; i++) {
+      testFeature(pmtilesRenderData.vectorFeatures[i].feature);
+    }
+    return bestPt ?? bestLine ?? bestPoly;
+  };
+
+  // Batched SVG <path> rendering: collapses thousands of GIS/PMTiles polygons, lines & points into ~3 DOM nodes per layer
+  const memoGisVectorsLayer = useMemo(() => {
+    if (isGisSuppressedByZoom) return null;
+    const rotRad = (mapRotationDeg * Math.PI) / 180;
+    const cosR = Math.cos(rotRad);
+    const sinR = Math.sin(rotRad);
+    const halfW = viewWidth / 2;
+    const halfH = viewHeight / 2;
+    const minX = worldViewBounds.minX;
+    const maxX = worldViewBounds.maxX;
+    const minY = worldViewBounds.minY;
+    const maxY = worldViewBounds.maxY;
+    const isRotated = mapRotationDeg !== 0;
+
+    const toScrX = (xNorth: number, yEast: number) => {
+      const u = (yEast - center.cx) * pixelsPerMeter;
+      if (!isRotated) return halfW + u;
+      const v = -(xNorth - center.cy) * pixelsPerMeter;
+      return halfW + u * cosR - v * sinR;
+    };
+    const toScrY = (xNorth: number, yEast: number) => {
+      const v = -(xNorth - center.cy) * pixelsPerMeter;
+      if (!isRotated) return halfH + v;
+      const u = (yEast - center.cx) * pixelsPerMeter;
+      return halfH + u * sinR + v * cosR;
+    };
+
+    type BatchedLayerBucket = {
+      layer: GisLayer;
+      polyParts: string[];
+      lineParts: string[];
+      pointParts: string[];
+      ptGrid: Set<number>;
+      isMvt: boolean;
+    };
+
+    const buckets = new Map<string, BatchedLayerBucket>();
+    const getBucket = (layer: GisLayer, isMvt: boolean): BatchedLayerBucket => {
+      let b = buckets.get(layer.id);
+      if (!b) {
+        b = {
+          layer,
+          polyParts: [],
+          lineParts: [],
+          pointParts: [],
+          ptGrid: new Set<number>(),
+          isMvt,
+        };
+        buckets.set(layer.id, b);
+      }
+      return b;
+    };
+
+    const appendFeatureToBucket = (b: BatchedLayerBucket, feat: GisFeatureItem, cullPts: boolean) => {
+      if (feat.geometryType === 'Point') {
+        const sx = toScrX(feat.anchor.x, feat.anchor.y);
+        const sy = toScrY(feat.anchor.x, feat.anchor.y);
+        if (sx < -24 || sx > viewWidth + 24 || sy < -24 || sy > viewHeight + 24) return;
+        if (cullPts) {
+          const gKey = Math.floor(sx / 6) * 4096 + Math.floor(sy / 6);
+          if (b.ptGrid.has(gKey)) return;
+          b.ptGrid.add(gKey);
+        }
+        const r = b.isMvt ? 5.2 : 6;
+        const x = sx.toFixed(1);
+        const y = sy.toFixed(1);
+        b.pointParts.push(
+          `M${x},${(sy - r).toFixed(1)}L${(sx + r).toFixed(1)},${y}L${x},${(sy + r).toFixed(1)}L${(sx - r).toFixed(1)},${y}Z`
+        );
+        return;
+      }
+
+      const bb = getGisFeatureBBox(feat);
+      if (bb.maxX < minX || bb.minX > maxX || bb.maxY < minY || bb.minY > maxY) {
+        return;
+      }
+      if (feat.geometryType === 'Polygon') {
+        const wPx = (bb.maxY - bb.minY) * pixelsPerMeter;
+        const hPx = (bb.maxX - bb.minX) * pixelsPerMeter;
+        if (wPx < 2.2 && hPx < 2.2) return;
+      }
+      const coords = feat.coords;
+      const len = coords.length;
+      if (len < 2) return;
+      let seg = '';
+      let lastSx = NaN;
+      let lastSy = NaN;
+      const lastIdx = len - 1;
+      for (let i = 0; i < len; i++) {
+        const c = coords[i];
+        const sx = toScrX(c.x, c.y);
+        const sy = toScrY(c.x, c.y);
+        if (i > 0 && i < lastIdx && Math.abs(sx - lastSx) < 0.8 && Math.abs(sy - lastSy) < 0.8) {
+          continue;
+        }
+        lastSx = sx;
+        lastSy = sy;
+        seg += i === 0 ? `M${sx.toFixed(1)},${sy.toFixed(1)}` : `L${sx.toFixed(1)},${sy.toFixed(1)}`;
+      }
+      if (feat.geometryType === 'Polygon') {
+        b.polyParts.push(`${seg}Z`);
+      } else {
+        b.lineParts.push(seg);
+      }
+    };
+
+    for (let li = 0; li < gisLayers.length; li++) {
+      const gl = gisLayers[li];
+      if (!gl.visible || gl.features.length === 0) continue;
+      const b = getBucket(gl, false);
+      const cullPts = gl.features.length > 300;
+      for (let fi = 0; fi < gl.features.length; fi++) {
+        appendFeatureToBucket(b, gl.features[fi], cullPts);
+      }
+    }
+    const mvtLen = pmtilesRenderData.vectorFeatures.length;
+    if (mvtLen > 0) {
+      const cullMvtPts = mvtLen > 300;
+      for (let i = 0; i < mvtLen; i++) {
+        const {layer, feature} = pmtilesRenderData.vectorFeatures[i];
+        appendFeatureToBucket(getBucket(layer, true), feature, cullMvtPts);
+      }
+    }
+
+    if (buckets.size === 0) return null;
     return (
-      <g pointerEvents={isPickModeActive ? 'none' : undefined}>
-        {gisLayers.map((gl) => {
-          if (!gl.visible || gl.features.length === 0) return null;
-          const gisPtGrid = gl.features.length > 400 ? new Set<number>() : null;
-          return (
-            <g key={`gis_vec_${gl.id}`} opacity={gl.opacity}>
-              {gl.features.map((feat) => {
-                const isSelectedGis = selectedGisFeat?.id === feat.id;
-                if (feat.geometryType === 'Polygon') {
-                  let fMinX = Infinity,
-                    fMaxX = -Infinity,
-                    fMinY = Infinity,
-                    fMaxY = -Infinity;
-                  for (const c of feat.coords) {
-                    if (c.x < fMinX) fMinX = c.x;
-                    if (c.x > fMaxX) fMaxX = c.x;
-                    if (c.y < fMinY) fMinY = c.y;
-                    if (c.y > fMaxY) fMaxY = c.y;
-                  }
-                  if (
-                    fMaxX < worldViewBounds.minX ||
-                    fMinX > worldViewBounds.maxX ||
-                    fMaxY < worldViewBounds.minY ||
-                    fMinY > worldViewBounds.maxY
-                  ) {
-                    return null;
-                  }
-                  const ptsAttr = buildCulledPtsAttr(feat.coords);
-                  return (
-                    <polygon
-                      key={feat.id}
-                      data-point-node="true"
-                      points={ptsAttr}
-                      fill={gl.color}
-                      fillOpacity={isSelectedGis ? 0.34 : 0.16}
-                      stroke={isSelectedGis ? '#CA8A04' : gl.color}
-                      strokeWidth={isSelectedGis ? 2.8 : 1.8}
-                      className="cursor-pointer"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        const acts = mapLayerActionsRef.current;
-                        if (acts.shouldIgnoreNodeClick()) return;
-                        acts.openGisFeaturePopup(feat, null);
-                      }}
-                    />
-                  );
-                }
-                if (feat.geometryType === 'LineString') {
-                  let fMinX = Infinity,
-                    fMaxX = -Infinity,
-                    fMinY = Infinity,
-                    fMaxY = -Infinity;
-                  for (const c of feat.coords) {
-                    if (c.x < fMinX) fMinX = c.x;
-                    if (c.x > fMaxX) fMaxX = c.x;
-                    if (c.y < fMinY) fMinY = c.y;
-                    if (c.y > fMaxY) fMaxY = c.y;
-                  }
-                  if (
-                    fMaxX < worldViewBounds.minX ||
-                    fMinX > worldViewBounds.maxX ||
-                    fMaxY < worldViewBounds.minY ||
-                    fMinY > worldViewBounds.maxY
-                  ) {
-                    return null;
-                  }
-                  const ptsAttr = buildCulledPtsAttr(feat.coords);
-                  return (
-                    <g key={feat.id}>
-                      <polyline
-                        points={ptsAttr}
-                        fill="none"
-                        stroke={isSelectedGis ? '#CA8A04' : gl.color}
-                        strokeWidth={isSelectedGis ? 3.2 : 2.1}
-                        strokeDasharray="6 3"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        pointerEvents="none"
-                      />
-                      <polyline
-                        data-point-node="true"
-                        points={ptsAttr}
-                        fill="none"
-                        stroke="transparent"
-                        strokeWidth={16}
-                        className="cursor-pointer"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          const acts = mapLayerActionsRef.current;
-                          if (acts.shouldIgnoreNodeClick()) return;
-                          acts.openGisFeaturePopup(feat, null);
-                        }}
-                      />
-                    </g>
-                  );
-                }
-                const s = toScr(feat.anchor.x, feat.anchor.y);
-                if (
-                  s.sx < -40 ||
-                  s.sx > viewWidth + 40 ||
-                  s.sy < -40 ||
-                  s.sy > viewHeight + 40
-                ) {
-                  return null;
-                }
-                if (gisPtGrid && !isSelectedGis) {
-                  const gKey = Math.floor(s.sx / 5) * 4096 + Math.floor(s.sy / 5);
-                  if (gisPtGrid.has(gKey)) return null;
-                  gisPtGrid.add(gKey);
-                }
-                return (
-                  <g
-                    key={feat.id}
-                    data-point-node="true"
-                    transform={`translate(${s.sx}, ${s.sy})`}
-                    className="cursor-pointer"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      const acts = mapLayerActionsRef.current;
-                      if (acts.shouldIgnoreNodeClick()) return;
-                      acts.openGisFeaturePopup(feat, null);
-                    }}
-                  >
-                    <circle r="18" fill="transparent" />
-                    {isSelectedGis && (
-                      <circle
-                        r="12"
-                        fill="#FACC15"
-                        fillOpacity="0.28"
-                        stroke="#CA8A04"
-                        strokeWidth="2.4"
-                      />
-                    )}
-                    <polygon
-                      points="0,-6.5 6.5,0 0,6.5 -6.5,0"
-                      fill={gl.color}
-                      stroke="#FFFFFF"
-                      strokeWidth="1.8"
-                    />
-                  </g>
-                );
-              })}
-            </g>
-          );
-        })}
-
-        {pmtilesRenderData.vectorFeatures.length > 0 && (
-          <g>
-            {pmtilesRenderData.vectorFeatures.map(({layer, feature}) => {
-              const isSelectedGis = selectedGisFeat?.id === feature.id;
-              if (feature.geometryType === 'Polygon') {
-                let fMinX = Infinity,
-                  fMaxX = -Infinity,
-                  fMinY = Infinity,
-                  fMaxY = -Infinity;
-                for (const c of feature.coords) {
-                  if (c.x < fMinX) fMinX = c.x;
-                  if (c.x > fMaxX) fMaxX = c.x;
-                  if (c.y < fMinY) fMinY = c.y;
-                  if (c.y > fMaxY) fMaxY = c.y;
-                }
-                if (
-                  fMaxX < worldViewBounds.minX ||
-                  fMinX > worldViewBounds.maxX ||
-                  fMaxY < worldViewBounds.minY ||
-                  fMinY > worldViewBounds.maxY
-                ) {
-                  return null;
-                }
-                const ptsAttr = feature.coords
-                  .map((c) => {
-                    const s = toScr(c.x, c.y);
-                    return `${s.sx},${s.sy}`;
-                  })
-                  .join(' ');
-                return (
-                  <polygon
-                    key={feature.id}
-                    data-point-node="true"
-                    points={ptsAttr}
-                    fill={layer.color}
-                    fillOpacity={isSelectedGis ? 0.35 * layer.opacity : 0.14 * layer.opacity}
-                    stroke={isSelectedGis ? '#CA8A04' : layer.color}
-                    strokeOpacity={layer.opacity}
-                    strokeWidth={isSelectedGis ? 2.5 : 1.5}
-                    className="cursor-pointer"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      const acts = mapLayerActionsRef.current;
-                      if (acts.shouldIgnoreNodeClick()) return;
-                      acts.openGisFeaturePopup(feature, null);
-                    }}
-                  />
-                );
-              }
-              if (feature.geometryType === 'LineString') {
-                let fMinX = Infinity,
-                  fMaxX = -Infinity,
-                  fMinY = Infinity,
-                  fMaxY = -Infinity;
-                for (const c of feature.coords) {
-                  if (c.x < fMinX) fMinX = c.x;
-                  if (c.x > fMaxX) fMaxX = c.x;
-                  if (c.y < fMinY) fMinY = c.y;
-                  if (c.y > fMaxY) fMaxY = c.y;
-                }
-                if (
-                  fMaxX < worldViewBounds.minX ||
-                  fMinX > worldViewBounds.maxX ||
-                  fMaxY < worldViewBounds.minY ||
-                  fMinY > worldViewBounds.maxY
-                ) {
-                  return null;
-                }
-                const ptsAttr = feature.coords
-                  .map((c) => {
-                    const s = toScr(c.x, c.y);
-                    return `${s.sx},${s.sy}`;
-                  })
-                  .join(' ');
-                return (
-                  <g key={feature.id}>
-                    <polyline
-                      points={ptsAttr}
-                      fill="none"
-                      stroke={isSelectedGis ? '#CA8A04' : layer.color}
-                      strokeOpacity={layer.opacity}
-                      strokeWidth={isSelectedGis ? 3 : 1.8}
-                      pointerEvents="none"
-                    />
-                    <polyline
-                      data-point-node="true"
-                      points={ptsAttr}
-                      fill="none"
-                      stroke="transparent"
-                      strokeWidth={14}
-                      className="cursor-pointer"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        const acts = mapLayerActionsRef.current;
-                        if (acts.shouldIgnoreNodeClick()) return;
-                        acts.openGisFeaturePopup(feature, null);
-                      }}
-                    />
-                  </g>
-                );
-              }
-              const s = toScr(feature.anchor.x, feature.anchor.y);
-              if (
-                s.sx < -30 ||
-                s.sx > viewWidth + 30 ||
-                s.sy < -30 ||
-                s.sy > viewHeight + 30
-              ) {
-                return null;
-              }
-              return (
-                <g
-                  key={feature.id}
-                  data-point-node="true"
-                  transform={`translate(${s.sx}, ${s.sy})`}
-                  className="cursor-pointer"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    const acts = mapLayerActionsRef.current;
-                    if (acts.shouldIgnoreNodeClick()) return;
-                    acts.openGisFeaturePopup(feature, null);
-                  }}
-                >
-                  <circle r="15" fill="transparent" />
-                  <polygon
-                    points="0,-5.5 5.5,0 0,5.5 -5.5,0"
-                    fill={layer.color}
-                    fillOpacity={layer.opacity}
-                    stroke="#FFFFFF"
-                    strokeWidth="1.5"
-                  />
-                </g>
-              );
-            })}
+      <g pointerEvents="none">
+        {Array.from(buckets.values()).map((b) => (
+          <g key={`gis_batch_${b.layer.id}`} opacity={b.layer.opacity}>
+            {b.polyParts.length > 0 && (
+              <path
+                d={b.polyParts.join('')}
+                fill={b.layer.color}
+                fillOpacity={b.isMvt ? 0.13 : 0.16}
+                stroke={b.layer.color}
+                strokeWidth={b.isMvt ? 1.4 : 1.7}
+                strokeLinejoin="round"
+              />
+            )}
+            {b.lineParts.length > 0 && (
+              <path
+                d={b.lineParts.join('')}
+                fill="none"
+                stroke={b.layer.color}
+                strokeWidth={b.isMvt ? 1.7 : 2.0}
+                strokeDasharray={b.isMvt ? undefined : '6 3'}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            )}
+            {b.pointParts.length > 0 && (
+              <path
+                d={b.pointParts.join('')}
+                fill={b.layer.color}
+                stroke="#FFFFFF"
+                strokeWidth="1.4"
+              />
+            )}
           </g>
-        )}
-
-        {selectedGisFeat && selectedGisFeat.coords.length > 1 && (
-          <g>
-            {selectedGisFeat.coords.slice(0, 40).map((c, idx) => {
-              const vs = toScr(c.x, c.y);
-              const active = selectedGisVertexIdx === idx;
-              return (
-                <g
-                  key={`gis_v_${idx}`}
-                  data-point-node="true"
-                  transform={`translate(${vs.sx}, ${vs.sy})`}
-                  className="cursor-pointer"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    const acts = mapLayerActionsRef.current;
-                    if (acts.shouldIgnoreNodeClick()) return;
-                    acts.openGisFeaturePopup(selectedGisFeat, idx);
-                  }}
-                >
-                  <circle r="14" fill="transparent" />
-                  <circle
-                    r={active ? 6.5 : 4.5}
-                    fill={active ? '#FACC15' : '#FFFFFF'}
-                    stroke={active ? '#92400E' : '#0284C7'}
-                    strokeWidth="2.2"
-                  />
-                </g>
-              );
-            })}
-          </g>
-        )}
+        ))}
       </g>
     );
   }, [
     isGisSuppressedByZoom,
     gisLayers,
     pmtilesRenderData.vectorFeatures,
+    worldViewBounds,
+    viewWidth,
+    viewHeight,
+    center.cx,
+    center.cy,
+    pixelsPerMeter,
+    mapRotationDeg,
+  ]);
+
+  // Lightweight selected GIS highlight overlay (separate from batched paths so tapping is instant)
+  const memoSelectedGisOverlay = useMemo(() => {
+    if (isGisSuppressedByZoom || !selectedGisFeat) return null;
+    const rotRad = (mapRotationDeg * Math.PI) / 180;
+    const cosR = Math.cos(rotRad);
+    const sinR = Math.sin(rotRad);
+    const toScr = (xNorth: number, yEast: number) => {
+      const u = (yEast - center.cx) * pixelsPerMeter;
+      const v = -(xNorth - center.cy) * pixelsPerMeter;
+      if (mapRotationDeg === 0) {
+        return {sx: viewWidth / 2 + u, sy: viewHeight / 2 + v};
+      }
+      return {
+        sx: viewWidth / 2 + u * cosR - v * sinR,
+        sy: viewHeight / 2 + u * sinR + v * cosR,
+      };
+    };
+    const feat = selectedGisFeat;
+    return (
+      <g pointerEvents={isPickModeActive ? 'none' : undefined}>
+        {feat.geometryType === 'Polygon' && (
+          <polygon
+            points={feat.coords
+              .map((c) => {
+                const s = toScr(c.x, c.y);
+                return `${s.sx.toFixed(1)},${s.sy.toFixed(1)}`;
+              })
+              .join(' ')}
+            fill="#FACC15"
+            fillOpacity={0.28}
+            stroke="#CA8A04"
+            strokeWidth={2.8}
+            pointerEvents="none"
+          />
+        )}
+        {feat.geometryType === 'LineString' && (
+          <polyline
+            points={feat.coords
+              .map((c) => {
+                const s = toScr(c.x, c.y);
+                return `${s.sx.toFixed(1)},${s.sy.toFixed(1)}`;
+              })
+              .join(' ')}
+            fill="none"
+            stroke="#CA8A04"
+            strokeWidth={3.2}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            pointerEvents="none"
+          />
+        )}
+        {feat.geometryType === 'Point' && (() => {
+          const s = toScr(feat.anchor.x, feat.anchor.y);
+          return (
+            <g transform={`translate(${s.sx.toFixed(1)}, ${s.sy.toFixed(1)})`} pointerEvents="none">
+              <circle r="12" fill="#FACC15" fillOpacity="0.3" stroke="#CA8A04" strokeWidth="2.4" />
+              <polygon points="0,-6.5 6.5,0 0,6.5 -6.5,0" fill="#CA8A04" stroke="#FFFFFF" strokeWidth="1.8" />
+            </g>
+          );
+        })()}
+        {feat.coords.length > 1 &&
+          feat.coords.slice(0, 40).map((c, idx) => {
+            const vs = toScr(c.x, c.y);
+            const active = selectedGisVertexIdx === idx;
+            return (
+              <g
+                key={`gis_v_${idx}`}
+                data-point-node="true"
+                transform={`translate(${vs.sx.toFixed(1)}, ${vs.sy.toFixed(1)})`}
+                className="cursor-pointer"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const acts = mapLayerActionsRef.current;
+                  if (acts.shouldIgnoreNodeClick()) return;
+                  acts.openGisFeaturePopup(feat, idx);
+                }}
+              >
+                <circle r="14" fill="transparent" />
+                <circle
+                  r={active ? 6.5 : 4.5}
+                  fill={active ? '#FACC15' : '#FFFFFF'}
+                  stroke={active ? '#92400E' : '#0284C7'}
+                  strokeWidth="2.2"
+                />
+              </g>
+            );
+          })}
+      </g>
+    );
+  }, [
+    isGisSuppressedByZoom,
     selectedGisFeat,
     selectedGisVertexIdx,
-    worldViewBounds,
     viewWidth,
     viewHeight,
     center.cx,
@@ -6051,23 +6239,88 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
                       </div>
                     </div>
                     {gl.visible && onUpdateGisLayer && (
-                      <div className="flex items-center gap-2 text-[10px] text-slate-600">
-                        <span className="shrink-0 font-bold">
-                          透過度 {Math.round(gl.opacity * 100)}%
-                        </span>
-                        <input
-                          type="range"
-                          min={0.15}
-                          max={1}
-                          step={0.05}
-                          value={gl.opacity}
-                          onChange={(e) =>
-                            onUpdateGisLayer(gl.id, {
-                              opacity: parseFloat(e.target.value),
-                            })
-                          }
-                          className="flex-1"
-                        />
+                      <div className="space-y-1.5 text-[10px] text-slate-600">
+                        {gl.pmtilesMeta?.tileType !== 'raster' && (() => {
+                          const propKeys = collectGisLayerPropertyKeys(gl, zone);
+                          const currentField = gl.labelField ?? '';
+                          const hasCurrentInKeys =
+                            !currentField || propKeys.includes(currentField);
+                          return (
+                            <div className="flex items-center gap-1.5">
+                              <span className="shrink-0 font-bold">点名項目</span>
+                              <select
+                                value={currentField}
+                                onChange={(e) =>
+                                  onUpdateGisLayer(gl.id, {
+                                    labelField: e.target.value || undefined,
+                                  })
+                                }
+                                aria-label={`${gl.name}の点名表示項目`}
+                                className="h-6 px-1.5 rounded border border-slate-300 bg-white text-[10.5px] font-bold text-slate-900 min-w-0 flex-1 max-w-[190px]"
+                              >
+                                <option value="">自動（標準）</option>
+                                {!hasCurrentInKeys && (
+                                  <option value={currentField}>{currentField}</option>
+                                )}
+                                {propKeys.map((k) => (
+                                  <option key={k} value={k}>
+                                    {k}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          );
+                        })()}
+                        <div className="flex flex-wrap items-center gap-1">
+                          <span className="shrink-0 font-bold mr-0.5">色</span>
+                          {GIS_PALETTE.map((swatch) => {
+                            const active = gl.color.toLowerCase() === swatch.toLowerCase();
+                            return (
+                              <button
+                                key={swatch}
+                                type="button"
+                                onClick={() => onUpdateGisLayer(gl.id, {color: swatch})}
+                                aria-label={`${gl.name}の色を${swatch}に変更`}
+                                className={`w-5 h-5 rounded-full border-2 transition-transform ${
+                                  active
+                                    ? 'border-slate-900 scale-110 shadow-xs'
+                                    : 'border-white shadow-2xs hover:scale-105'
+                                }`}
+                                style={{backgroundColor: swatch}}
+                              />
+                            );
+                          })}
+                          <label
+                            className="h-5 px-1.5 rounded-full border border-slate-300 bg-white hover:bg-slate-50 flex items-center gap-1 cursor-pointer text-[9.5px] font-bold text-slate-700"
+                            title="任意の色を選択"
+                          >
+                            <input
+                              type="color"
+                              value={/^#[0-9a-fA-F]{6}$/.test(gl.color) ? gl.color : '#0284C7'}
+                              onChange={(e) => onUpdateGisLayer(gl.id, {color: e.target.value})}
+                              className="w-3 h-3 p-0 border-0 bg-transparent cursor-pointer"
+                            />
+                            <span>他</span>
+                          </label>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <span className="shrink-0 font-bold">
+                            透過度 {Math.round(gl.opacity * 100)}%
+                          </span>
+                          <input
+                            type="range"
+                            min={0.15}
+                            max={1}
+                            step={0.05}
+                            value={gl.opacity}
+                            onChange={(e) =>
+                              onUpdateGisLayer(gl.id, {
+                                opacity: parseFloat(e.target.value),
+                              })
+                            }
+                            className="flex-1"
+                          />
+                        </div>
                       </div>
                     )}
                   </div>
@@ -7497,8 +7750,9 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
             </g>
           )}
 
-          {/* Memoized GIS Vector Layers & PMTiles MVT Vectors */}
+          {/* Memoized Batched GIS Vector Layers & PMTiles MVT Vectors */}
           {memoGisVectorsLayer}
+          {memoSelectedGisOverlay}
 
           {!planeTableOnly && !gisKnownPointMode && !hideStation && !hideSightAndPrismVectors && lastObsScreen && (
             <line
@@ -8804,12 +9058,14 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
               : selectedGisFeat.anchor;
           const attrEntries = sortGisAttributeEntries(selectedGisFeat.properties, 12);
 
+          const selLayer = gisLayers.find((g) => g.id === selectedGisFeat.layerId);
           const buildPromoted = (): Omit<SurveyPoint, 'id' | 'createdAt'> =>
             gisFeatureToSurveyPoint(selectedGisFeat, {
               customName: gisPromoteName,
               customZ: parseFloat(gisPromoteZ),
               vertexIndex: selectedGisVertexIdx,
               pointType: 'control',
+              preferredLabelField: selLayer?.labelField,
             });
 
           return (
@@ -8820,7 +9076,7 @@ export const SurveyPlanMap: React.FC<SurveyPlanMapProps> = ({
                     GIS {selectedGisFeat.geometryType === 'Point' ? '点' : selectedGisFeat.geometryType === 'LineString' ? '線' : '面'}
                   </span>
                   <span className="font-extrabold text-slate-900 truncate">
-                    {formatGisFeatureLabel(selectedGisFeat) || selectedGisFeat.name}
+                    {formatGisFeatureLabel(selectedGisFeat, selLayer?.labelField) || selectedGisFeat.name}
                   </span>
                 </div>
                 <button
