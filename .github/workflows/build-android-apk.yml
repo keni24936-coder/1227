@@ -92,11 +92,17 @@ jobs:
 
       - name: Build Debug APK
         working-directory: android
+        shell: bash
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: gradle assembleDebug --no-daemon --stacktrace
+        run: |
+          GRADLE_NET_OPTS="-Dorg.gradle.internal.http.connectionTimeout=60000 -Dorg.gradle.internal.http.socketTimeout=60000 -Dorg.gradle.internal.repository.max.retries=5 -Dorg.gradle.internal.repository.initial.backoff=1000"
+          if ! gradle assembleDebug --no-daemon --stacktrace $GRADLE_NET_OPTS; then
+            echo "::warning title=Gradle retry::First assembleDebug failed; retrying once with --refresh-dependencies..."
+            gradle assembleDebug --no-daemon --stacktrace --refresh-dependencies $GRADLE_NET_OPTS
+          fi
 
       - name: Verify APK alignment, signature, and metadata
         shell: bash
